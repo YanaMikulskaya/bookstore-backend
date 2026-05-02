@@ -193,10 +193,11 @@ app.post('/api/auth/login', async (req, res) => {
 
 // ========== КНИГИ ==========
 
-// Получить все книги (с фильтрацией и сортировкой)
+// Получить все книги (с фильтрацией, сортировкой и ПАГИНАЦИЕЙ)
 app.get('/api/books', (req, res) => {
   try {
-    const { sort, genre, limit = 100 } = req.query;
+    const { sort, genre, limit, offset } = req.query;
+
     let sql = 'SELECT * FROM books';
     const params = [];
 
@@ -214,11 +215,30 @@ app.get('/api/books', (req, res) => {
     else if (sort === 'title') sql += ' ORDER BY title ASC';
     else sql += ' ORDER BY id ASC';
 
-    sql += ' LIMIT ?';
-    params.push(Number(limit));
+    // Пагинация (если переданы limit и offset)
+    if (limit !== undefined && offset !== undefined) {
+      sql += ' LIMIT ? OFFSET ?';
+      params.push(parseInt(limit), parseInt(offset));
+    }
 
     const books = query(sql, params);
-    res.json(books);
+
+    // Получаем общее количество (нужно для расчёта страниц на фронте)
+    let countSql = 'SELECT COUNT(*) as total FROM books';
+    const countParams = [];
+    if (genre) {
+      countSql += ' WHERE genre = ?';
+      countParams.push(genre);
+    }
+    const totalResult = query(countSql, countParams);
+    const total = totalResult[0].total;
+
+    res.json({
+      data: books,
+      total,
+      limit: limit ? parseInt(limit) : null,
+      offset: offset ? parseInt(offset) : null,
+    });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
