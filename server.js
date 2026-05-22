@@ -5,11 +5,28 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+require('dotenv').config();
+const nodemailer = require('nodemailer');
 const { initDatabase, query, get, run } = require('./database');
 
 const app = express();
 const JWT_SECRET = process.env.JWT_SECRET || 'my_secret_key';
+const REFRESH_SECRET = process.env.REFRESH_SECRET || 'my_refresh_secret_key';
+const ACCESS_TOKEN_EXPIRY = '15m';
+const REFRESH_TOKEN_EXPIRY = '40m';
 const ADMIN_SECRET = '2521920';
+
+// Настройка email transporter
+const emailTransporter = nodemailer.createTransport({
+  host: process.env.EMAIL_HOST,
+  port: process.env.EMAIL_PORT,
+  secure: false,
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS,
+  },
+});
 
 app.use(cors());
 app.use(express.json());
@@ -52,8 +69,67 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
-// Раздача статических файлов (чтобы картинки были доступны)
+// Раздача статических файлов
 app.use('/uploads', express.static('uploads'));
+
+// ========== ФУНКЦИЯ ОТПРАВКИ ПИСЬМА ==========
+async function sendVerificationEmail(email, verificationToken) {
+  const verificationUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/verify-email?token=${verificationToken}`;
+
+  const html = `
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <style>
+        body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
+        .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+        .header { background-color: #4CAF50; color: white; padding: 20px; text-align: center; }
+        .content { padding: 20px; background-color: #f9f9f9; }
+        .button { 
+          display: inline-block; 
+          padding: 12px 24px; 
+          background-color: #4CAF50; 
+          color: white; 
+          text-decoration: none; 
+          border-radius: 4px;
+          margin: 20px 0;
+        }
+        .footer { text-align: center; padding: 20px; font-size: 12px; color: #666; }
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <div class="header">
+          <h1>Подтверждение регистрации</h1>
+        </div>
+        <div class="content">
+          <p>Здравствуйте!</p>
+          <p>Спасибо за регистрацию в нашем книжном магазине!</p>
+          <p>Для завершения регистрации и получения доступа к аккаунту, пожалуйста, подтвердите ваш email адрес:</p>
+          <div style="text-align: center;">
+            <a href="${verificationUrl}" class="button">Подтвердить email</a>
+          </div>
+          <p>Или скопируйте эту ссылку в браузер:</p>
+          <p style="word-break: break-all;">${verificationUrl}</p>
+          <p>Ссылка действительна в течение 24 часов.</p>
+          <p>Если вы не регистрировались на нашем сайте, просто проигнорируйте это письмо.</p>
+        </div>
+        <div class="footer">
+          <p>© ${new Date().getFullYear()} Книжный магазин. Все права защищены.</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+
+  await emailTransporter.sendMail({
+    from: `"Книжный магазин" <${process.env.EMAIL_USER}>`,
+    to: email,
+    subject: 'Подтверждение регистрации в книжном магазине',
+    html,
+  });
+}
 
 // ========== MIDDLEWARE ДЛЯ ПРОВЕРКИ ТОКЕНА ==========
 const auth = (req, res, next) => {
@@ -67,10 +143,36 @@ const auth = (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
+    if (decoded.type !== 'access') {
+      return res.status(401).json({ error: 'Неверный тип токена' });
+    }
     req.userId = decoded.userId;
     next();
   } catch (error) {
-    res.status(401).json({ error: 'Неверный или просроченный токен.' });
+    if (error.name === 'TokenExpiredError') {
+      return res
+        .status(401)
+        .json({ error: 'Токен истёк', code: 'TOKEN_EXPIRED' });
+    }
+    res.status(401).json({ error: 'Неверный токен.' });
+  }
+};
+
+// ========== MIDDLEWARE ДЛЯ ПРОВЕРКИ ПОДТВЕРЖДЕНИЯ EMAIL ==========
+const isEmailVerified = async (req, res, next) => {
+  try {
+    const user = get('SELECT email_verified FROM users WHERE id = ?', [
+      req.userId,
+    ]);
+    if (!user || !user.email_verified) {
+      return res.status(403).json({
+        error:
+          'Email не подтверждён. Пожалуйста, подтвердите email для доступа к этой функции.',
+      });
+    }
+    next();
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
 };
 
@@ -83,7 +185,9 @@ app.get('/', (req, res) => {
 app.get('/api/stats', async (req, res) => {
   try {
     const totalBooks = get('SELECT COUNT(*) as count FROM books');
-    const totalUsers = get('SELECT COUNT(*) as count FROM users');
+    const totalUsers = get(
+      'SELECT COUNT(*) as count FROM users WHERE email_verified = 1',
+    );
     const priceStats = get(
       'SELECT AVG(price) as avg, MIN(price) as min, MAX(price) as max FROM books',
     );
@@ -102,12 +206,17 @@ app.get('/api/stats', async (req, res) => {
 
 // ========== АУТЕНТИФИКАЦИЯ ==========
 
-// Регистрация
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { name, email, password, adminSecret } = req.body;
 
-    // Проверяем, не существует ли пользователь
+    // Валидация
+    if (!name || !email || !password) {
+      return res
+        .status(400)
+        .json({ error: 'Все поля обязательны для заполнения' });
+    }
+
     const existing = get('SELECT id FROM users WHERE email = ?', [email]);
     if (existing) {
       return res
@@ -115,30 +224,236 @@ app.post('/api/auth/register', async (req, res) => {
         .json({ error: 'Пользователь с таким email уже существует.' });
     }
 
-    // Хешируем пароль
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Проверяем, хочет ли пользователь стать админом
     let role = 'user';
     if (adminSecret && adminSecret === ADMIN_SECRET) {
       role = 'admin';
       console.log(`🔐 Пользователь ${email} стал АДМИНИСТРАТОРОМ!`);
     }
 
-    // Создаём пользователя
+    // Генерируем токен для подтверждения email
+    const verificationToken = crypto.randomBytes(32).toString('hex');
+    const verificationExpires = new Date();
+    verificationExpires.setHours(verificationExpires.getHours() + 24); // Токен действителен 24 часа
+
     const result = run(
-      'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
-      [name, email, hashedPassword, role],
+      `INSERT INTO users (name, email, password, role, verification_token, verification_expires, email_verified) 
+       VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      [
+        name,
+        email,
+        hashedPassword,
+        role,
+        verificationToken,
+        verificationExpires.toISOString(),
+      ],
     );
 
-    // Создаём токен
-    const token = jwt.sign({ userId: result.lastInsertRowid }, JWT_SECRET, {
-      expiresIn: '7d',
+    const userId = result.lastInsertRowid;
+
+    // Отправляем письмо с подтверждением
+    try {
+      await sendVerificationEmail(email, verificationToken);
+      console.log(`✉️ Письмо с подтверждением отправлено на ${email}`);
+    } catch (emailError) {
+      console.error('Ошибка отправки письма:', emailError);
+      // Удаляем пользователя, если письмо не отправилось
+      run('DELETE FROM users WHERE id = ?', [userId]);
+      return res
+        .status(500)
+        .json({ error: 'Не удалось отправить письмо с подтверждением' });
+    }
+
+    // Возвращаем данные пользователя (без токенов!)
+    res.status(201).json({
+      success: true,
+      message: 'Письмо с подтверждением отправлено на ваш email',
+      user: {
+        id: userId,
+        name: name,
+        email: email,
+        role: role,
+      },
     });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// ПОДТВЕРЖДЕНИЕ EMAIL
+app.post('/api/auth/verify-email', async (req, res) => {
+  try {
+    const { token } = req.body;
+
+    if (!token) {
+      return res
+        .status(400)
+        .json({ error: 'Токен подтверждения не предоставлен' });
+    }
+
+    // Ищем пользователя с таким токеном
+    const user = get(
+      `SELECT id, name, email, role, verification_expires 
+       FROM users 
+       WHERE verification_token = ? AND email_verified = 0`,
+      [token],
+    );
+
+    if (!user) {
+      return res
+        .status(400)
+        .json({ error: 'Неверный или уже использованный токен подтверждения' });
+    }
+
+    // Проверяем, не истёк ли токен
+    if (new Date(user.verification_expires) < new Date()) {
+      return res
+        .status(400)
+        .json({ error: 'Срок действия токена истёк. Запросите новое письмо.' });
+    }
+
+    // Подтверждаем email
+    run(
+      `UPDATE users 
+       SET email_verified = 1, verification_token = NULL, verification_expires = NULL 
+       WHERE id = ?`,
+      [user.id],
+    );
+
+    // Создаём токены после подтверждения email
+    const accessToken = jwt.sign(
+      { userId: user.id, type: 'access' },
+      JWT_SECRET,
+      {
+        expiresIn: ACCESS_TOKEN_EXPIRY,
+      },
+    );
+    const refreshToken = jwt.sign(
+      { userId: user.id, type: 'refresh' },
+      REFRESH_SECRET,
+      {
+        expiresIn: REFRESH_TOKEN_EXPIRY,
+      },
+    );
+
+    // Сохраняем refresh токен в БД
+    const expiresAt = new Date();
+    expiresAt.setMinutes(expiresAt.getMinutes() + 40);
+    run(
+      'INSERT INTO refresh_tokens (token, user_id, expires_at) VALUES (?, ?, ?)',
+      [refreshToken, user.id, expiresAt.toISOString()],
+    );
 
     res.json({
-      token,
-      user: { id: result.lastInsertRowid, name, email, role },
+      accessToken,
+      refreshToken,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+      },
+      message: 'Email успешно подтверждён! Выполнен автоматический вход.',
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ПОВТОРНАЯ ОТПРАВКА ПИСЬМА С ПОДТВЕРЖДЕНИЕМ
+app.post('/api/auth/resend-verification', async (req, res) => {
+  try {
+    const { email } = req.body;
+
+    const user = get(
+      'SELECT id, email_verified, name FROM users WHERE email = ?',
+      [email],
+    );
+
+    if (!user) {
+      return res.status(404).json({ error: 'Пользователь не найден' });
+    }
+
+    if (user.email_verified) {
+      return res.status(400).json({ error: 'Email уже подтверждён' });
+    }
+
+    // Генерируем новый токен
+    const newVerificationToken = crypto.randomBytes(32).toString('hex');
+    const newExpires = new Date();
+    newExpires.setHours(newExpires.getHours() + 24);
+
+    run(
+      'UPDATE users SET verification_token = ?, verification_expires = ? WHERE id = ?',
+      [newVerificationToken, newExpires.toISOString(), user.id],
+    );
+
+    // Отправляем новое письмо
+    await sendVerificationEmail(email, newVerificationToken);
+    console.log(`✉️ Повторное письмо с подтверждением отправлено на ${email}`);
+
+    res.json({ message: 'Новое письмо с подтверждением отправлено' });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ВХОД (только для подтверждённых пользователей)
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    const user = get('SELECT * FROM users WHERE email = ?', [email]);
+    if (!user) {
+      return res.status(400).json({ error: 'Неверный email или пароль.' });
+    }
+
+    // Проверяем, подтверждён ли email
+    if (!user.email_verified) {
+      return res.status(403).json({
+        error:
+          'Email не подтверждён. Пожалуйста, проверьте почту и подтвердите регистрацию.',
+        needsVerification: true,
+      });
+    }
+
+    const isValid = await bcrypt.compare(password, user.password);
+    if (!isValid) {
+      return res.status(400).json({ error: 'Неверный email или пароль.' });
+    }
+
+    const accessToken = jwt.sign(
+      { userId: user.id, type: 'access' },
+      JWT_SECRET,
+      { expiresIn: ACCESS_TOKEN_EXPIRY },
+    );
+    const refreshToken = jwt.sign(
+      { userId: user.id, type: 'refresh' },
+      REFRESH_SECRET,
+      { expiresIn: REFRESH_TOKEN_EXPIRY },
+    );
+
+    // Удаляем старые refresh токены пользователя
+    run('DELETE FROM refresh_tokens WHERE user_id = ?', [user.id]);
+
+    // Сохраняем новый refresh токен
+    const expiresAt = new Date();
+    expiresAt.setMinutes(expiresAt.getMinutes() + 40);
+    run(
+      'INSERT INTO refresh_tokens (token, user_id, expires_at) VALUES (?, ?, ?)',
+      [refreshToken, user.id, expiresAt.toISOString()],
+    );
+
+    res.json({
+      accessToken,
+      refreshToken,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+      },
     });
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -160,40 +475,53 @@ const isAdmin = async (req, res, next) => {
   }
 };
 
-// Вход
-app.post('/api/auth/login', async (req, res) => {
+// Обновление токена
+app.post('/api/auth/refresh', (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { refreshToken } = req.body;
 
-    // Ищем пользователя
-    const user = get('SELECT * FROM users WHERE email = ?', [email]);
-    if (!user) {
-      return res.status(400).json({ error: 'Неверный email или пароль.' });
+    if (!refreshToken) {
+      return res.status(401).json({ error: 'Refresh токен не предоставлен' });
     }
 
-    // Проверяем пароль
-    const isValid = await bcrypt.compare(password, user.password);
-    if (!isValid) {
-      return res.status(400).json({ error: 'Неверный email или пароль.' });
+    let decoded;
+    try {
+      decoded = jwt.verify(refreshToken, REFRESH_SECRET);
+    } catch {
+      return res
+        .status(401)
+        .json({ error: 'Неверный или просроченный refresh токен' });
     }
 
-    // Создаём токен
-    const token = jwt.sign({ userId: user.id }, JWT_SECRET, {
-      expiresIn: '7d',
-    });
+    const storedToken = get(
+      'SELECT * FROM refresh_tokens WHERE token = ? AND user_id = ?',
+      [refreshToken, decoded.userId],
+    );
 
-    res.json({
-      token,
-      user: { id: user.id, name: user.name, email: user.email },
-    });
+    if (!storedToken) {
+      return res.status(401).json({ error: 'Refresh токен не найден' });
+    }
+
+    if (new Date(storedToken.expires_at) < new Date()) {
+      run('DELETE FROM refresh_tokens WHERE token = ?', [refreshToken]);
+      return res.status(401).json({ error: 'Refresh токен истёк' });
+    }
+
+    const newAccessToken = jwt.sign(
+      { userId: decoded.userId, type: 'access' },
+      JWT_SECRET,
+      { expiresIn: ACCESS_TOKEN_EXPIRY },
+    );
+
+    res.json({ accessToken: newAccessToken });
   } catch (error) {
-    res.status(400).json({ error: error.message });
+    res.status(500).json({ error: error.message });
   }
 });
 
-// ========== КНИГИ ==========
+// ========== КНИГИ (все маршруты с проверкой подтверждения email) ==========
 
-// Получить все книги (с фильтрацией, сортировкой и ПАГИНАЦИЕЙ)
+// Получить все книги (публичный)
 app.get('/api/books', (req, res) => {
   try {
     const { sort, genre, limit, offset } = req.query;
@@ -201,13 +529,11 @@ app.get('/api/books', (req, res) => {
     let sql = 'SELECT * FROM books';
     const params = [];
 
-    // Фильтр по жанру
     if (genre) {
       sql += ' WHERE genre = ?';
       params.push(genre);
     }
 
-    // Сортировка
     if (sort === 'year') sql += ' ORDER BY year ASC';
     else if (sort === '-year') sql += ' ORDER BY year DESC';
     else if (sort === 'price') sql += ' ORDER BY price ASC';
@@ -215,7 +541,6 @@ app.get('/api/books', (req, res) => {
     else if (sort === 'title') sql += ' ORDER BY title ASC';
     else sql += ' ORDER BY id ASC';
 
-    // Пагинация (если переданы limit и offset)
     if (limit !== undefined && offset !== undefined) {
       sql += ' LIMIT ? OFFSET ?';
       params.push(parseInt(limit), parseInt(offset));
@@ -223,7 +548,6 @@ app.get('/api/books', (req, res) => {
 
     const books = query(sql, params);
 
-    // Получаем общее количество (нужно для расчёта страниц на фронте)
     let countSql = 'SELECT COUNT(*) as total FROM books';
     const countParams = [];
     if (genre) {
@@ -244,7 +568,7 @@ app.get('/api/books', (req, res) => {
   }
 });
 
-// Поиск книг по названию или автору
+// Поиск книг (публичный)
 app.get('/api/books/search', (req, res) => {
   try {
     const { q } = req.query;
@@ -266,7 +590,7 @@ app.get('/api/books/search', (req, res) => {
   }
 });
 
-// Получить книгу по ID
+// Получить книгу по ID (публичный)
 app.get('/api/books/:id', (req, res) => {
   try {
     const book = get('SELECT * FROM books WHERE id = ?', [req.params.id]);
@@ -279,8 +603,8 @@ app.get('/api/books/:id', (req, res) => {
   }
 });
 
-// Добавить книгу (требует авторизацию)
-app.post('/api/books', auth, isAdmin, (req, res) => {
+// Добавить книгу (требует авторизацию и подтверждённый email)
+app.post('/api/books', auth, isEmailVerified, isAdmin, (req, res) => {
   try {
     const {
       title,
@@ -322,63 +646,7 @@ app.post('/api/books', auth, isAdmin, (req, res) => {
     res.status(400).json({ error: error.message });
   }
 });
-
-// Добавить книгу с обложкой (один запрос)
-app.post(
-  '/api/books-with-cover',
-  auth,
-  isAdmin,
-  upload.single('cover'),
-  async (req, res) => {
-    try {
-      const {
-        title,
-        author,
-        year,
-        genre,
-        price,
-        short_description,
-        long_description,
-      } = req.body;
-
-      if (!title || !author || !year) {
-        return res
-          .status(400)
-          .json({ error: 'Название, автор и год обязательны.' });
-      }
-
-      let coverUrl = null;
-      if (req.file) {
-        coverUrl = `/uploads/${req.file.filename}`;
-      }
-
-      const result = run(
-        `INSERT INTO books (title, author, year, genre, price, cover_url, short_description, long_description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          title,
-          author,
-          year,
-          genre || null,
-          price || 0,
-          coverUrl,
-          short_description || null,
-          long_description || null,
-        ],
-      );
-
-      const newBook = get('SELECT * FROM books WHERE id = ?', [
-        result.lastInsertRowid,
-      ]);
-      res.status(201).json(newBook);
-    } catch (error) {
-      res.status(500).json({ error: error.message });
-    }
-  },
-);
-
-// Обновить книгу (требует авторизацию)
-app.put('/api/books/:id', auth, isAdmin, (req, res) => {
+app.put('/api/books/:id', auth, isEmailVerified, isAdmin, (req, res) => {
   try {
     const {
       title,
@@ -398,9 +666,9 @@ app.put('/api/books/:id', auth, isAdmin, (req, res) => {
 
     run(
       `UPDATE books SET 
-        title = ?, author = ?, year = ?, genre = ?, 
-        price = ?, cover_url = ?, short_description = ?, long_description = ?
-       WHERE id = ?`,
+      title = ?, author = ?, year = ?, genre = ?, 
+      price = ?, cover_url = ?, short_description = ?, long_description = ?
+      WHERE id = ?`,
       [
         title,
         author,
@@ -423,8 +691,7 @@ app.put('/api/books/:id', auth, isAdmin, (req, res) => {
   }
 });
 
-// Удалить книгу (требует авторизацию)
-app.delete('/api/books/:id', auth, isAdmin, (req, res) => {
+app.delete('/api/books/:id', auth, isEmailVerified, isAdmin, (req, res) => {
   try {
     const existing = get('SELECT cover_url FROM books WHERE id = ?', [
       req.params.id,
@@ -433,7 +700,6 @@ app.delete('/api/books/:id', auth, isAdmin, (req, res) => {
       return res.status(404).json({ error: 'Книга не найдена.' });
     }
 
-    // Удаляем файл обложки, если он есть
     if (existing.cover_url) {
       const filePath = path.join(__dirname, existing.cover_url);
       if (fs.existsSync(filePath)) {
@@ -447,57 +713,7 @@ app.delete('/api/books/:id', auth, isAdmin, (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
-
-// ========== ЗАГРУЗКА ОБЛОЖЕК ==========
-
-// Загрузить только обложку (без создания книги)
-app.post('/api/upload-cover', auth, upload.single('cover'), (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'Файл не загружен' });
-    }
-
-    const coverUrl = `/uploads/${req.file.filename}`;
-    res.json({ coverUrl, filename: req.file.filename });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Обновить обложку у существующей книги
-app.put('/api/books/:id/cover', auth, async (req, res) => {
-  try {
-    const { coverUrl } = req.body;
-
-    const book = get('SELECT cover_url FROM books WHERE id = ?', [
-      req.params.id,
-    ]);
-    if (!book) {
-      return res.status(404).json({ error: 'Книга не найдена.' });
-    }
-
-    // Удаляем старую обложку, если она была
-    if (book.cover_url) {
-      const oldFilePath = path.join(__dirname, book.cover_url);
-      if (fs.existsSync(oldFilePath)) {
-        fs.unlinkSync(oldFilePath);
-      }
-    }
-
-    run('UPDATE books SET cover_url = ? WHERE id = ?', [
-      coverUrl,
-      req.params.id,
-    ]);
-    res.json({ message: 'Обложка обновлена', coverUrl });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// ========== ИЗБРАННОЕ ==========
-
-// Получить избранное пользователя
-app.get('/api/favorites', auth, (req, res) => {
+app.get('/api/favorites', auth, isEmailVerified, (req, res) => {
   try {
     const favorites = query(
       `SELECT b.* FROM books b
@@ -513,25 +729,20 @@ app.get('/api/favorites', auth, (req, res) => {
 });
 
 // Добавить в избранное
-app.post('/api/favorites/:bookId', auth, (req, res) => {
+app.post('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const bookId = req.params.bookId;
-
-    // Проверяем, существует ли книга
     const book = get('SELECT id FROM books WHERE id = ?', [bookId]);
     if (!book) {
       return res.status(404).json({ error: 'Книга не найдена.' });
     }
 
-    // Добавляем в избранное (если уже есть — игнорируем)
     try {
       run('INSERT INTO favorites (user_id, book_id) VALUES (?, ?)', [
         req.userId,
         bookId,
       ]);
-    } catch (e) {
-      // Уже в избранном — просто игнорируем
-    }
+    } catch (e) {}
 
     res.json({ message: 'Книга добавлена в избранное.' });
   } catch (error) {
@@ -540,7 +751,7 @@ app.post('/api/favorites/:bookId', auth, (req, res) => {
 });
 
 // Удалить из избранного
-app.delete('/api/favorites/:bookId', auth, (req, res) => {
+app.delete('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const result = run(
       'DELETE FROM favorites WHERE user_id = ? AND book_id = ?',
@@ -556,8 +767,6 @@ app.delete('/api/favorites/:bookId', auth, (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
-
-// ========== ЖАНРЫ (список всех жанров) ==========
 app.get('/api/genres', (req, res) => {
   try {
     const genres = query(
@@ -568,7 +777,6 @@ app.get('/api/genres', (req, res) => {
     res.status(500).json({ error: error.message });
   }
 });
-
 // ========== ЗАПУСК СЕРВЕРА ==========
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, async () => {
@@ -577,18 +785,14 @@ app.listen(PORT, async () => {
 ╔══════════════════════════════════════════════════════════╗
 ║      КНИЖНЫЙ МАГАЗИН - API СЕРВЕР ЗАПУЩЕН                ║
 ╠══════════════════════════════════════════════════════════╣
-║  Адрес: http://localhost:${PORT}                            ║
+║  Адрес: http://localhost:${PORT}                         ║
 ║  База данных: SQLite (database.sqlite)                   ║
 ╠══════════════════════════════════════════════════════════╣
-║  Основные эндпоинты:                                     ║
 ║  GET    /api/books           - все книги                 ║
-║  GET    /api/books/:id       - книга по ID               ║
-║  GET    /api/books/search?q= - поиск                     ║
 ║  POST   /api/auth/register   - регистрация               ║
+║  POST   /api/auth/verify-email - подтверждение email     ║
+║  POST   /api/auth/resend-verification - повторная отправка║
 ║  POST   /api/auth/login      - вход                      ║
-║  GET    /api/favorites       - избранное                 ║
-║  POST   /api/upload-cover    - загрузить обложку         ║
-║  POST   /api/books-with-cover- создать книгу с обложкой  ║
 ╚══════════════════════════════════════════════════════════╝
   `);
 });

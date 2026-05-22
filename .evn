@@ -1,0 +1,8 @@
+JWT_SECRET=my_secret_key
+REFRESH_SECRET=my_refresh_secret_key
+EMAIL_HOST=smtp.gmail.com
+EMAIL_PORT=587
+EMAIL_USER=your-email@gmail.com
+EMAIL_PASS=your-app-password
+FRONTEND_URL=http://localhost:3000
+ADMIN_SECRET=2521920
