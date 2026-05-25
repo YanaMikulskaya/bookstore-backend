@@ -23,6 +23,7 @@
   "homepage": "https://github.com/YanaMikulskaya/bookstore-backend#readme",
   "dependencies": {
     "bcryptjs": "^3.0.3",
+    "camelcase-keys": "^10.0.2",
     "cors": "^2.8.6",
     "crypto": "^1.0.1",
     "dotenv": "^17.4.2",

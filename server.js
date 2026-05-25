@@ -23,6 +23,48 @@ const ACCESS_TOKEN_EXPIRY = '15m';
 const REFRESH_TOKEN_EXPIRY = '40m';
 const ADMIN_SECRET = '2521920';
 
+// ========== ФУНКЦИИ ДЛЯ ТРАНСФОРМАЦИИ В CAMELCASE ==========
+// 🔄 Преобразует snake_case в camelCase
+function toCamelCase(str) {
+  return str.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+}
+
+// 🔄 Рекурсивно преобразует все ключи объекта из snake_case в camelCase
+function convertToCamelCase(obj) {
+  if (obj === null || typeof obj !== 'object') return obj;
+
+  if (Array.isArray(obj)) {
+    return obj.map((item) => convertToCamelCase(item));
+  }
+
+  const result = {};
+  for (const [key, value] of Object.entries(obj)) {
+    const camelKey = toCamelCase(key);
+    result[camelKey] = convertToCamelCase(value);
+  }
+  return result;
+}
+
+// ========== MIDDLEWARE ДЛЯ ТРАНСФОРМАЦИИ В CAMELCASE ==========
+// 🔄 Этот middleware автоматически конвертирует все ответы сервера из snake_case в camelCase
+app.use((req, res, next) => {
+  const originalJson = res.json;
+  res.json = function (data) {
+    // Не трансформируем ошибки (у них есть поле error)
+    if (data && data.error) {
+      return originalJson.call(this, data);
+    }
+    // Не трансформируем null или undefined
+    if (data === null || data === undefined) {
+      return originalJson.call(this, data);
+    }
+    // Трансформируем snake_case → camelCase
+    const camelCaseData = convertToCamelCase(data);
+    originalJson.call(this, camelCaseData);
+  };
+  next();
+});
+
 // ========== БАЗА ДАННЫХ ==========
 const DB_PATH = path.join(__dirname, 'database.sqlite');
 let db = null;
@@ -35,7 +77,7 @@ async function initDatabase() {
   }
   db = new SQL.Database(dbBuffer);
 
-  // Таблица users
+  // Таблица users - хранит информацию о пользователях
   db.run(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,7 +92,7 @@ async function initDatabase() {
     )
   `);
 
-  // Таблица refresh_tokens
+  // Таблица refresh_tokens - хранит refresh токены
   db.run(`
     CREATE TABLE IF NOT EXISTS refresh_tokens (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,7 +104,7 @@ async function initDatabase() {
     )
   `);
 
-  // Таблица books
+  // Таблица books - хранит информацию о книгах
   db.run(`
     CREATE TABLE IF NOT EXISTS books (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,7 +119,7 @@ async function initDatabase() {
     )
   `);
 
-  // Таблица favorites
+  // Таблица favorites - избранные книги пользователей
   db.run(`
     CREATE TABLE IF NOT EXISTS favorites (
       user_id INTEGER NOT NULL,
@@ -89,7 +131,7 @@ async function initDatabase() {
     )
   `);
 
-  // Таблица cart
+  // Таблица cart - корзина пользователей
   db.run(`
     CREATE TABLE IF NOT EXISTS cart (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,6 +157,7 @@ function saveDatabase() {
   }
 }
 
+// Выполнение SELECT запросов - возвращает массив объектов
 function query(sql, params = []) {
   if (!db) throw new Error('База данных не инициализирована');
   const stmt = db.prepare(sql);
@@ -127,6 +170,7 @@ function query(sql, params = []) {
   return result;
 }
 
+// Выполнение INSERT, UPDATE, DELETE запросов
 function run(sql, params = []) {
   if (!db) throw new Error('База данных не инициализирована');
   db.run(sql, params);
@@ -142,6 +186,7 @@ function run(sql, params = []) {
   return { changes: 1, lastInsertRowid };
 }
 
+// Выполнение SELECT запроса - возвращает одну строку
 function get(sql, params = []) {
   if (!db) throw new Error('База данных не инициализирована');
   const stmt = db.prepare(sql);
@@ -162,6 +207,7 @@ const emailTransporter = nodemailer.createTransport({
   secure: false,
 });
 
+// Отправка письма для подтверждения email
 async function sendVerificationEmail(email, verificationToken) {
   const verificationUrl = `${process.env.FRONTEND_URL || 'http://localhost:3000'}/verify-email?token=${verificationToken}`;
   const html = `
@@ -172,9 +218,9 @@ async function sendVerificationEmail(email, verificationToken) {
       <style>
         body { font-family: Arial, sans-serif; line-height: 1.6; color: #333; }
         .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-        .header { background-color: #4CAF50; color: white; padding: 20px; text-align: center; }
+        .header { background-color: #e6509b; color: white; padding: 20px; text-align: center; }
         .content { padding: 20px; background-color: #f9f9f9; }
-        .button { display: inline-block; padding: 12px 24px; background-color: #4CAF50; color: white; text-decoration: none; border-radius: 4px; margin: 20px 0; }
+        .button { display: inline-block; padding: 12px 24px; background-color: #e6509b; color: white; text-decoration: none; border-radius: 4px; margin: 20px 0; }
         .footer { text-align: center; padding: 20px; font-size: 12px; color: #666; }
       </style>
     </head>
@@ -238,7 +284,7 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
 });
 
-// Auth middleware
+// Middleware аутентификации
 const auth = (req, res, next) => {
   const token = req.header('Authorization')?.replace('Bearer ', '');
   if (!token) return res.status(401).json({ error: 'Нет доступа' });
@@ -258,6 +304,7 @@ const auth = (req, res, next) => {
   }
 };
 
+// Middleware проверки подтверждения email
 const isEmailVerified = async (req, res, next) => {
   try {
     const user = get('SELECT email_verified FROM users WHERE id = ?', [
@@ -272,6 +319,7 @@ const isEmailVerified = async (req, res, next) => {
   }
 };
 
+// Middleware проверки прав администратора
 const isAdmin = async (req, res, next) => {
   try {
     const user = get('SELECT role FROM users WHERE id = ?', [req.userId]);
@@ -287,11 +335,13 @@ const isAdmin = async (req, res, next) => {
 };
 
 // ========== МАРШРУТЫ ==========
+
+// 🏠 Главная - проверка работы API
 app.get('/', (req, res) => {
   res.json({ message: 'Bookstore API работает!' });
 });
 
-// Статистика
+// 📊 Статистика
 app.get('/api/stats', async (req, res) => {
   try {
     const totalBooks = get('SELECT COUNT(*) as count FROM books');
@@ -313,7 +363,7 @@ app.get('/api/stats', async (req, res) => {
   }
 });
 
-// Регистрация
+// 📝 Регистрация
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { name, email, password, adminSecret } = req.body;
@@ -362,7 +412,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-// Подтверждение email
+// ✅ Подтверждение email
 app.post('/api/auth/verify-email', async (req, res) => {
   try {
     const { token } = req.body;
@@ -411,7 +461,7 @@ app.post('/api/auth/verify-email', async (req, res) => {
   }
 });
 
-// Повторная отправка письма
+// 📧 Повторная отправка письма
 app.post('/api/auth/resend-verification', async (req, res) => {
   try {
     const { email } = req.body;
@@ -435,7 +485,7 @@ app.post('/api/auth/resend-verification', async (req, res) => {
   }
 });
 
-// Вход
+// 🔑 Вход в систему
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -482,7 +532,7 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// Получить текущего пользователя
+// 👤 Получить текущего пользователя
 app.get('/api/auth/me', auth, (req, res) => {
   try {
     const user = get(
@@ -496,7 +546,7 @@ app.get('/api/auth/me', auth, (req, res) => {
   }
 });
 
-// Обновление токена
+// 🔄 Обновление токена
 app.post('/api/auth/refresh', (req, res) => {
   try {
     const { refreshToken } = req.body;
@@ -530,63 +580,95 @@ app.post('/api/auth/refresh', (req, res) => {
 });
 
 // ========== КНИГИ ==========
+
+// 📚 Получить список книг
 app.get('/api/books', (req, res) => {
   try {
     const { sort, genre, limit, offset } = req.query;
+
+    const sortMapping = {
+      year: 'year ASC',
+      '-year': 'year DESC',
+      price: 'price ASC',
+      '-price': 'price DESC',
+      title: 'title ASC',
+    };
+
+    const sortClause = sortMapping[sort] || 'id ASC';
+
     let sql = 'SELECT * FROM books';
     const params = [];
+
     if (genre) {
       sql += ' WHERE genre = ?';
       params.push(genre);
     }
-    if (sort === 'year') sql += ' ORDER BY year ASC';
-    else if (sort === '-year') sql += ' ORDER BY year DESC';
-    else if (sort === 'price') sql += ' ORDER BY price ASC';
-    else if (sort === '-price') sql += ' ORDER BY price DESC';
-    else if (sort === 'title') sql += ' ORDER BY title ASC';
-    else sql += ' ORDER BY id ASC';
-    if (limit !== undefined && offset !== undefined) {
+
+    sql += ` ORDER BY ${sortClause}`;
+
+    const validLimit = limit ? Math.max(1, parseInt(limit)) : null;
+    const validOffset = offset ? Math.max(0, parseInt(offset)) : null;
+
+    if (validLimit && validOffset !== null) {
       sql += ' LIMIT ? OFFSET ?';
-      params.push(parseInt(limit), parseInt(offset));
+      params.push(validLimit, validOffset);
     }
+
     const books = query(sql, params);
+
     let countSql = 'SELECT COUNT(*) as total FROM books';
     const countParams = [];
     if (genre) {
       countSql += ' WHERE genre = ?';
       countParams.push(genre);
     }
+
     const totalResult = query(countSql, countParams);
+
     res.json({
       data: books,
       total: totalResult[0].total,
-      limit: limit ? parseInt(limit) : null,
-      offset: offset ? parseInt(offset) : null,
+      limit: validLimit,
+      offset: validOffset,
+      sort: sort || 'id',
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
+// 🔍 Поиск книг
 app.get('/api/books/search', (req, res) => {
   try {
     const { q } = req.query;
-    if (!q) return res.status(400).json({ error: 'Введите поисковый запрос' });
+
+    if (!q) {
+      return res.status(400).json({
+        error: 'Введите поисковый запрос',
+      });
+    }
+
+    const search = `%${q.toLowerCase()}%`;
 
     const books = query(
-      `SELECT * FROM books 
-       WHERE title LIKE ? COLLATE NOCASE 
-       OR author LIKE ? COLLATE NOCASE 
-       ORDER BY title ASC 
+      `SELECT *
+       FROM books
+       WHERE LOWER(title) LIKE ?
+          OR LOWER(author) LIKE ?
+       ORDER BY title ASC
        LIMIT 50`,
-      [`%${q}%`, `%${q}%`],
+      [search, search],
     );
+
     res.json(books);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({
+      error: error.message,
+    });
   }
 });
 
+// 📖 Получить одну книгу
 app.get('/api/books/:id', (req, res) => {
   try {
     const book = get('SELECT * FROM books WHERE id = ?', [req.params.id]);
@@ -597,6 +679,7 @@ app.get('/api/books/:id', (req, res) => {
   }
 });
 
+// ➕ Создать книгу (админ)
 app.post('/api/books', auth, isEmailVerified, isAdmin, (req, res) => {
   try {
     const {
@@ -636,6 +719,7 @@ app.post('/api/books', auth, isEmailVerified, isAdmin, (req, res) => {
   }
 });
 
+// ✏️ Обновить книгу (админ)
 app.put('/api/books/:id', auth, isEmailVerified, isAdmin, (req, res) => {
   try {
     const {
@@ -673,6 +757,7 @@ app.put('/api/books/:id', auth, isEmailVerified, isAdmin, (req, res) => {
   }
 });
 
+// 🗑️ Удалить книгу (админ)
 app.delete('/api/books/:id', auth, isEmailVerified, isAdmin, (req, res) => {
   try {
     const existing = get('SELECT cover_url FROM books WHERE id = ?', [
@@ -691,11 +776,11 @@ app.delete('/api/books/:id', auth, isEmailVerified, isAdmin, (req, res) => {
 });
 
 // ========== ИЗБРАННОЕ ==========
+
 function getFavoritesWithPagination(userId, offset = 0, limit = 10) {
   offset = Math.max(0, parseInt(offset) || 0);
   limit = Math.min(100, Math.max(1, parseInt(limit) || 10));
 
-  // ✅ Исправленный запрос
   const favorites = query(
     `SELECT b.id, b.title, b.author, b.year, b.genre, b.price, b.cover_url, b.short_description, b.long_description, f.created_at as favorited_at 
      FROM favorites f 
@@ -722,6 +807,7 @@ function getFavoritesWithPagination(userId, offset = 0, limit = 10) {
   };
 }
 
+// ⭐ Получить избранное
 app.get('/api/favorites', auth, isEmailVerified, (req, res) => {
   try {
     const offset = req.query.offset || 0;
@@ -733,6 +819,7 @@ app.get('/api/favorites', auth, isEmailVerified, (req, res) => {
   }
 });
 
+// ⭐ Получить ID избранных книг
 app.get('/api/favorites/ids', auth, isEmailVerified, (req, res) => {
   try {
     const favorites = query(`SELECT book_id FROM favorites WHERE user_id = ?`, [
@@ -745,7 +832,7 @@ app.get('/api/favorites/ids', auth, isEmailVerified, (req, res) => {
   }
 });
 
-// ➕ Добавить в избранное
+// ⭐ Добавить в избранное
 app.post('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const bookId = req.params.bookId;
@@ -754,20 +841,8 @@ app.post('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
     const offset = parseInt(req.query.offset) || 0;
     const limit = parseInt(req.query.limit) || 0;
 
-    console.log('📝 POST /api/favorites/', bookId);
-    console.log('userId:', req.userId);
-    console.log(
-      'hasPagination:',
-      hasPagination,
-      'offset:',
-      offset,
-      'limit:',
-      limit,
-    );
-
     const book = get('SELECT id, title FROM books WHERE id = ?', [bookId]);
     if (!book) {
-      console.log('❌ Книга не найдена');
       return res.status(404).json({ error: 'Книга не найдена.' });
     }
 
@@ -778,7 +853,6 @@ app.post('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
 
     let isNew = false;
     if (!existing) {
-      console.log('➕ Добавляем в избранное');
       run('INSERT INTO favorites (user_id, book_id) VALUES (?, ?)', [
         req.userId,
         bookId,
@@ -797,7 +871,6 @@ app.post('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
     };
 
     if (hasPagination && limit > 0) {
-      console.log('📄 Возвращаем с пагинацией');
       const updatedFavorites = getFavoritesWithPagination(
         req.userId,
         offset,
@@ -809,25 +882,19 @@ app.post('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
 
     res.json(response);
   } catch (error) {
-    console.error('❌ ОШИБКА в POST /api/favorites/:bookId:');
-    console.error('Сообщение:', error.message);
-    console.error('Stack:', error.stack);
     res.status(500).json({ error: error.message });
   }
 });
 
-// ❌ Удалить из избранного
+// ⭐ Удалить из избранного
 app.delete('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const bookId = req.params.bookId;
-
-    // ⚡ ИЗМЕНЕНИЕ: проверяем, переданы ли limit и offset
     const hasPagination =
       req.query.limit !== undefined && req.query.offset !== undefined;
     const offset = parseInt(req.query.offset) || 0;
     const limit = parseInt(req.query.limit) || 0;
 
-    // Получаем информацию о книге перед удалением
     const book = get('SELECT id, title FROM books WHERE id = ?', [bookId]);
 
     const result = run(
@@ -841,7 +908,6 @@ app.delete('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
       });
     }
 
-    //  базовый ответ без списка книг
     const response = {
       success: true,
       message: 'Книга удалена из избранного.',
@@ -850,7 +916,6 @@ app.delete('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
       bookTitle: book?.title || 'Неизвестная книга',
     };
 
-    //  только если переданы limit и offset - добавляем список книг
     if (hasPagination && limit > 0) {
       const updatedFavorites = getFavoritesWithPagination(
         req.userId,
@@ -868,6 +933,8 @@ app.delete('/api/favorites/:bookId', auth, isEmailVerified, (req, res) => {
 });
 
 // ========== КОРЗИНА ==========
+
+// 🛒 Получить корзину
 app.get('/api/cart', auth, isEmailVerified, (req, res) => {
   try {
     const cart = query(
@@ -881,7 +948,7 @@ app.get('/api/cart', auth, isEmailVerified, (req, res) => {
   }
 });
 
-// Получить ID и количество книг в корзине
+// 🛒 Получить ID книг в корзине
 app.get('/api/cart/items', auth, isEmailVerified, (req, res) => {
   try {
     const cart = query(
@@ -894,6 +961,7 @@ app.get('/api/cart/items', auth, isEmailVerified, (req, res) => {
   }
 });
 
+// 🛒 Добавить в корзину
 app.post('/api/cart/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const bookId = req.params.bookId;
@@ -931,6 +999,7 @@ app.post('/api/cart/:bookId', auth, isEmailVerified, (req, res) => {
   }
 });
 
+// 🛒 Обновить количество
 app.put('/api/cart/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const bookId = req.params.bookId;
@@ -960,6 +1029,7 @@ app.put('/api/cart/:bookId', auth, isEmailVerified, (req, res) => {
   }
 });
 
+// 🛒 Удалить из корзины
 app.delete('/api/cart/:bookId', auth, isEmailVerified, (req, res) => {
   try {
     const bookId = req.params.bookId;
@@ -985,6 +1055,7 @@ app.delete('/api/cart/:bookId', auth, isEmailVerified, (req, res) => {
   }
 });
 
+// 🛒 Очистить корзину
 app.delete('/api/cart', auth, isEmailVerified, (req, res) => {
   try {
     run('DELETE FROM cart WHERE user_id = ?', [req.userId]);
@@ -994,6 +1065,7 @@ app.delete('/api/cart', auth, isEmailVerified, (req, res) => {
   }
 });
 
+// 🏷️ Получить жанры
 app.get('/api/genres', (req, res) => {
   try {
     const genres = query(
@@ -1009,12 +1081,16 @@ app.get('/api/genres', (req, res) => {
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, async () => {
   await initDatabase();
+  db.create_function('LOWER', (s) =>
+    s == null ? null : String(s).toLowerCase(),
+  );
   console.log(`
 ╔══════════════════════════════════════════════════════════╗
 ║      КНИЖНЫЙ МАГАЗИН - API СЕРВЕР ЗАПУЩЕН                ║
 ╠══════════════════════════════════════════════════════════╣
 ║  Адрес: http://localhost:${PORT}                         ║
 ║  База данных: SQLite (database.sqlite)                   ║
+║  Трансформация ответов: snake_case → camelCase           ║
 ╚══════════════════════════════════════════════════════════╝
   `);
 });
